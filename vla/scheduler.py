@@ -13,7 +13,7 @@ from __future__ import annotations
 import calendar
 import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional, Tuple
 
 WEEKDAYS = {
@@ -60,7 +60,7 @@ def parse(spec: str) -> Schedule:
 
 def last_due(s: Schedule, now: datetime) -> datetime:
     """Último momento programado igual o anterior a `now` (no aplica a intervalos)."""
-    at = now.replace(hour=s.hour, minute=s.minute, second=0, microsecond=0)
+    at = now.replace(hour=s.hour, minute=s.minute, second=0, microsecond=0, fold=0)
     if s.kind == "daily":
         return at if at <= now else at - timedelta(days=1)
     if s.kind == "weekly":
@@ -104,4 +104,6 @@ def is_due(s: Schedule, now: datetime, last_run: Optional[datetime]) -> bool:
         return last_run is None or now - last_run >= timedelta(minutes=s.minutes)
     if last_run is None:
         return False  # la primera vez solo se registra; así un reinicio no dispara nada atrasado
-    return last_due(s, now) > last_run
+    # En UTC: la noche que se adelanta el reloj, las 02:30 no existen y caen después de las 03:00.
+    last, due, current = (at.astimezone(timezone.utc) for at in (last_run, last_due(s, now), now))
+    return last < due <= current

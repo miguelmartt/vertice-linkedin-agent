@@ -1,5 +1,6 @@
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from vla.scheduler import ScheduleError, is_due, next_due, parse
 
@@ -26,6 +27,20 @@ class SchedulerTest(unittest.TestCase):
 
     def test_first_run_of_a_fixed_time_job_does_not_fire(self):
         self.assertFalse(is_due(parse("09:00"), WED, None))
+
+    def test_once_a_day_even_when_the_clocks_change(self):
+        try:
+            madrid = ZoneInfo("Europe/Madrid")
+        except ZoneInfoNotFoundError:
+            self.skipTest("sin base de datos de husos horarios")
+        for night in (datetime(2026, 10, 24, 20, tzinfo=timezone.utc), datetime(2027, 3, 27, 20, tzinfo=timezone.utc)):
+            for spec in ("02:30", "sun 02:30", "03:00", "08:30"):
+                last, runs = night, 0
+                for minute in range(14 * 60):
+                    now = (night + timedelta(minutes=minute)).astimezone(madrid)
+                    if is_due(parse(spec), now, last):
+                        last, runs = datetime.fromisoformat(now.isoformat()), runs + 1  # como se guarda
+                self.assertEqual(runs, 1, f"{spec}, {night:%d/%m}")
 
     def test_next_daily(self):
         self.assertEqual(next_due(parse("09:00"), WED), datetime(2026, 11, 5, 9, 0))

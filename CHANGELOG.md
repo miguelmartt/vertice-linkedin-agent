@@ -32,6 +32,7 @@ Posts go out exactly once and when you choose, you can ask for the post you want
 - One malformed link in a page or a feed no longer takes down the draft or the whole source.
 - On pages where `<article>` only wraps related links (DeepMind's blog), Claude was given those links instead of the text.
 - Link cards could have a space before a full stop or a comma.
+- A schedule between 02:00 and 02:59 ran over and over the night the clocks go forward, and twice the night they go back.
 - Double taps no longer spend two Claude calls, and a question you never answered stops waiting after 12 hours.
 - Stopping the service in the middle of something isn't reported as an error: it tells you what it left halfway when it starts again.
 
