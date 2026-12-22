@@ -9,5 +9,4 @@ La imagen va con un diseño fijo con el estilo de {{owner}}; tú eliges el dise�
 - title: el titular de la imagen, de 8 a 90 caracteres (mejor por debajo de 60), sin punto final. No copies la primera línea del post: escribe un titular de prensa, concreto.
 - highlight: un trozo literal del titular, de 2 a 4 palabras, que se pinta en lima: lo más importante. Cópialo carácter a carácter, o déjalo vacío.
 - body, points y stat: rellena solo los del diseño elegido; deja los demás vacíos ("", [] y {"value": "", "label": ""}).
-- alt: lo que pone la imagen, para quien no la ve (hasta 300 caracteres).
 - Las mismas reglas del texto: castellano de España, nada de humo, nada inventado, sin emojis, sin markdown y sin URL.

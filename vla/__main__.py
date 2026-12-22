@@ -10,28 +10,44 @@ import signal
 import subprocess
 import sys
 import time
-from datetime import timedelta
 from typing import List, Optional
 
 from . import __version__, card, sources
 from .config import Config, ConfigError, load_env_file
+from .http import redact
+from .linkedin import LinkedInError
+from .llm import claude_env
 from .util import parse_date
+
+BAD_CONFIG = 2  # la unidad de systemd no reintenta con este código: hay que corregir la configuración
+
+
+class SafeFormatter(logging.Formatter):
+    """Registro sin tokens, tampoco en los mensajes de error ni en las trazas."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact(super().format(record))
 
 
 def setup_logging() -> None:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s", stream=sys.stdout)
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(SafeFormatter("%(levelname)s %(name)s: %(message)s"))
+    logging.basicConfig(level=logging.INFO, handlers=[handler])
 
 
 def cmd_run(cfg: Config) -> int:
     from .app import App
 
     missing = cfg.missing("telegram", "profile") + ([] if cfg.dry_run else cfg.missing("linkedin"))
-    if missing:
-        print("Faltan variables: " + ", ".join(missing), file=sys.stderr)
-        return 2
+    problems = (["Faltan variables: " + ", ".join(missing)] if missing else []) + cfg.errors()
+    if problems:
+        print("\n".join(problems), file=sys.stderr)
+        return BAD_CONFIG
+    for warning in cfg.warnings():
+        logging.getLogger("vla").warning("%s", warning)
     app = App(cfg)
 
     def stop(*_: object) -> None:
@@ -61,11 +77,18 @@ def cmd_check(cfg: Config, claude: bool = False) -> int:
         missing = cfg.missing(feature)
         line(not missing, f"Variables de {feature}", ", ".join(missing) if missing else "completas",
              required=not (feature == "linkedin" and cfg.dry_run))
+    for problem in cfg.errors():
+        line(False, "Configuración", problem)
+    for warning in cfg.warnings():
+        line(False, "Configuración", warning, required=False)
     path = shutil.which(cfg.claude_bin)
     if path:
-        out = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=60)
-        line(out.returncode == 0, "Claude Code", (out.stdout or out.stderr).strip().splitlines()[0]
-             if (out.stdout or out.stderr) else "")
+        try:
+            out = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=60, env=claude_env())
+            said = (out.stdout or out.stderr).strip().splitlines()
+            line(out.returncode == 0, "Claude Code", said[0] if said else "")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            line(False, "Claude Code", str(exc)[:200])
     else:
         line(False, "Claude Code", f"no encuentro {cfg.claude_bin}")
     line(bool(os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")), "CLAUDE_CODE_OAUTH_TOKEN",
@@ -94,30 +117,32 @@ def cmd_check(cfg: Config, claude: bool = False) -> int:
         try:
             started = time.monotonic()
             sample = {"layout": "frase", "theme": "oscuro", "title": "Prueba de imagen", "highlight": "imagen",
-                      "body": "", "alt": "Prueba"}
+                      "body": ""}
             png = app.render_png(card.html_for(sample, eyebrow="Prueba", source="", brand=cfg.card_brand,
                                                site=cfg.site_host, day=app.today()))
             width, height = card.png_size(png)
             line(True, "Imágenes", f"{width}×{height} en {time.monotonic() - started:.1f} s con {app.chromium}")
         except Exception as exc:
             line(False, "Imágenes", str(exc)[:300], required=False)
+    token = app.db.get_meta("li_token") or {}
     profile = app.db.get_meta("li_profile") or {}
-    expires = parse_date((app.db.get_meta("li_token") or {}).get("expires_at"))
+    expires = parse_date(token.get("expires_at"))
     if profile.get("sub") and expires and expires > app.now():
-        line(True, "LinkedIn", f"{profile.get('name')}, permiso hasta el {expires:%d/%m/%Y}")
+        detail, valid = f"{profile.get('name')}, permiso hasta el {expires:%d/%m/%Y}", True
+        if not cfg.dry_run:
+            try:
+                valid = app.li.introspect(token["access_token"]).get("active") is not False
+                detail += "" if valid else ", pero LinkedIn dice que ya no vale: /linkedin en Telegram"
+            except LinkedInError as exc:
+                detail += f" (sin comprobar: {exc})"
+        line(valid, "LinkedIn", detail, required=False)
     else:
         line(False, "LinkedIn", "sin conectar o caducado: /linkedin en Telegram", required=False)
-    current = app.now()
-    for label, fn in (
-        ("Hugging Face", lambda: sources.huggingface(current, cfg.hf_min_likes)),
-        ("GitHub", lambda: sources.github_trending(current, cfg.github_min_stars, cfg.github_owners, cfg.github_token)),
-        ("Hacker News", lambda: sources.hackernews(current, cfg.hn_min_points)),
-        ("Tus repos", lambda: sources.own_repos(cfg.github_owners, cfg.github_token, cfg.own_exclude, current)),
-    ):
+    for name, fetch_items in app.source_list(app.now()):
         try:
-            line(True, label, f"{len(fn())} temas ahora")
+            line(True, f"Fuente {name}", f"{len(fetch_items())} temas ahora")
         except Exception as exc:
-            line(False, label, str(exc)[:200], required=False)
+            line(False, f"Fuente {name}", redact(str(exc))[:200], required=False)
     if claude:
         try:
             schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
@@ -132,16 +157,13 @@ def cmd_check(cfg: Config, claude: bool = False) -> int:
 
 def cmd_collect(cfg: Config, limit: int) -> int:
     """Busca novedades, las guarda y enseña los mejores temas de cada tipo, sin Claude ni Telegram."""
-    from .app import FRESH_DAYS, App
+    from .app import App
 
     app = App(cfg)
     new = app.collect()
     print(f"Temas nuevos: {sum(new.values())} {new}")
-    cands = app.db.candidates((app.now() - timedelta(days=FRESH_DAYS)).isoformat())
-    for kind in (*sources.OUTSIDE_KINDS, "own"):
-        group = [c for c in cands if c["kind"] == kind][:limit]
-        if group:
-            print(f"\n{sources.KIND_LABEL[kind]}")
+    for kind, group in app.topics(limit):
+        print(f"\n{sources.KIND_LABEL[kind]}")
         for c in group:
             print(f"  {c['score']:4.2f}  {c['title'][:70]:70}  {sources.metrics_line(c)}")
     errors = (app.db.get_meta("last_collect") or {}).get("errors") or {}
@@ -175,6 +197,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub.add_parser("status", help="estado en consola")
     args = parser.parse_args(argv)
 
+    os.umask(0o077)  # lo que cree una orden (la base de datos guarda el token de LinkedIn), solo para su usuario
     setup_logging()
     try:
         if args.env_file:
@@ -182,10 +205,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         cfg = Config.from_env()
     except OSError as exc:
         print(f"No puedo leer {args.env_file}: {exc.strerror}", file=sys.stderr)
-        return 2
+        return BAD_CONFIG
     except ConfigError as exc:
         print(exc, file=sys.stderr)
-        return 2
+        return BAD_CONFIG
     if args.command == "run":
         return cmd_run(cfg)
     if args.command == "check":

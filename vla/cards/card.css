@@ -132,11 +132,11 @@ h1 {
 
 .hl { color: var(--accent-text); }
 
-/* Rotulador: una banda lisa en la mitad baja de las letras (dos cortes secos, sin transición),
-   para no tapar los rabos de la línea de arriba. */
+/* Rotulador: una banda en la mitad baja de las letras, para no tapar los rabos de la línea de arriba.
+   Es de color liso y sin tramos transparentes: en el PDF, su borde sale como una línea negra. */
 .claro .hl {
     color: var(--accent-ink);
-    background-image: linear-gradient(transparent 52%, var(--accent) 52%, var(--accent) 94%, transparent 94%);
+    background: linear-gradient(var(--accent), var(--accent)) no-repeat 0 90% / 100% 42%;
     padding: 0 0.06em;
     -webkit-box-decoration-break: clone;
     box-decoration-break: clone;
@@ -229,4 +229,32 @@ h1 {
     font-size: 40px;
     line-height: 1.3;
     color: var(--fg-2);
+}
+
+/* --- carrusel: varias hojas del mismo tamaño, para el PDF ----------------- */
+
+/* 1080 × 1350 px, en centésimas justas de pulgada: Chromium redondea la hoja hacia arriba y, si no,
+   queda una línea blanca al pie de las páginas oscuras. */
+@page { size: 11.25in 14.06in; margin: 0; }
+
+.multi, .multi body {
+    height: auto;
+    overflow: visible;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+}
+
+.multi .card { height: 14.06in; break-after: page; }
+.multi .card:last-child { break-after: auto; }
+.multi .main { gap: 44px; }
+
+.step {
+    align-self: flex-start;
+    padding: 10px 20px;
+    border-radius: 14px;
+    background: var(--accent);
+    color: var(--accent-ink);
+    font-family: "Geist Mono", monospace;
+    font-size: 40px;
+    font-weight: 600;
 }

@@ -1,16 +1,18 @@
 """La imagen de los posts: lo que propone Claude se recorta, se escapa y se pinta sin scripts ni red."""
 
 import os
+import re
 import sqlite3
 import tempfile
 import unittest
 from datetime import date
 from pathlib import Path
+from unittest import mock
 
 from vla import card
 from vla.db import DB
 from vla.telegram import multipart
-from tests.helpers import CARD, FAKE_PNG
+from tests.helpers import CARD, CAROUSEL, FAKE_PNG
 
 
 def page(spec, **kw):
@@ -24,7 +26,7 @@ class CardSpecTest(unittest.TestCase):
     def test_keeps_only_the_fields_of_its_layout(self):
         spec, problems = card.clean_spec({**CARD, "body": "sobra", "stat": {"value": "9", "label": "sobra"}})
         self.assertEqual(problems, [])
-        self.assertEqual(set(spec), {"layout", "theme", "title", "highlight", "points", "alt"})
+        self.assertEqual(set(spec), {"layout", "theme", "title", "highlight", "points"})
 
     def test_reports_what_does_not_fit(self):
         _, problems = card.clean_spec({"layout": "lista", "title": "Corto", "points": ["uno"]})
@@ -44,6 +46,45 @@ class CardSpecTest(unittest.TestCase):
     def test_unknown_theme_is_dark(self):
         spec, _ = card.clean_spec({**CARD, "theme": "neón"})
         self.assertEqual(spec["theme"], "oscuro")
+
+
+class CarouselTest(unittest.TestCase):
+    def test_cleans_what_claude_proposes(self):
+        spec, problems = card.clean_carousel({**CAROUSEL, "title": "🎠 Un **agente** con freno de mano", "theme": "neón"})
+        self.assertEqual(problems, [])
+        self.assertEqual((spec["layout"], spec["theme"], spec["title"]),
+                         ("carrusel", "oscuro", "Un agente con freno de mano"))
+        self.assertEqual(spec["highlight"], "freno de mano")
+
+    def test_reports_what_does_not_fit(self):
+        for change, expected in (({"slides": CAROUSEL["slides"][:2]}, "2 páginas"), ({"closing": "Fin."}, "el cierre"),
+                                 ({"title": "x" * 71}, "titular"), ({"slides": None}, "0 páginas"),
+                                 ({"slides": [{"title": "Uno", "body": "Corto"}] * 3}, "el texto de la página 3")):
+            _, problems = card.clean_carousel({**CAROUSEL, **change})
+            self.assertIn(expected, "; ".join(problems))
+        self.assertTrue(card.clean_carousel("no es un carrusel")[1])
+
+    def test_one_sheet_per_page_all_of_it_escaped(self):
+        raw = {**CAROUSEL, "slides": [{"title": "<b>Uno</b>", "body": "Un texto con <script>alert(1)</script> dentro"},
+                                      *CAROUSEL["slides"][1:]]}
+        html = page(card.clean_carousel(raw)[0])
+        self.assertEqual(html.count('<div class="card">'), 5)  # portada, tres páginas y cierre
+        self.assertNotIn("<script", html)
+        self.assertIn("&lt;script&gt;", html)
+        self.assertIn("default-src 'none'", html)
+
+    def test_its_text_can_be_checked(self):
+        text = card.plain_text(card.clean_carousel(CAROUSEL)[0])
+        for part in (CAROUSEL["title"], CAROUSEL["slides"][2]["body"], CAROUSEL["closing"]):
+            self.assertIn(part, text)
+        self.assertEqual(card.plain_text(None), "")
+
+    def test_a_pdf_with_missing_pages_is_not_accepted(self):
+        self.assertEqual(card.pdf_pages(b"%PDF-1.7 /Type /Pages /Type /Page /Type/Page"), 2)
+        self.assertEqual(card.pdf_pages(b"<html>"), 0)
+        with mock.patch.object(card, "_chromium", return_value=(b"%PDF-1.7 /Type /Page", "código 0")):
+            with self.assertRaises(card.CardError):
+                card.render_pdf(page(card.clean_carousel(CAROUSEL)[0]), "chromium")
 
 
 class CardPageTest(unittest.TestCase):
@@ -125,6 +166,14 @@ class RealChromiumTest(unittest.TestCase):
         for raw in samples:
             png = card.render(page(card.clean_spec(raw)[0]), os.environ["VLA_TEST_CHROMIUM"])
             self.assertEqual(card.png_size(png), (1080, 1350))
+
+    def test_renders_a_carousel(self):
+        html = page(card.clean_carousel(CAROUSEL)[0])
+        pdf = card.render_pdf(html, os.environ["VLA_TEST_CHROMIUM"])
+        self.assertEqual(card.pdf_pages(pdf), 5)
+        sizes = {tuple(round(float(x)) for x in m) for m in re.findall(rb"/MediaBox\s*\[\s*0 0 ([\d.]+) ([\d.]+)", pdf)}
+        self.assertEqual(sizes, {(810, 1012)})  # 1080 × 1350 px, en puntos
+        self.assertEqual(card.png_size(card.render(html, os.environ["VLA_TEST_CHROMIUM"])), (1080, 1350))
 
 
 if __name__ == "__main__":

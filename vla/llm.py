@@ -44,7 +44,8 @@ class LLM:
     def run(self, task: str, system: str, prompt: str, schema: Dict[str, Any], model: str,
             timeout: Optional[int] = None) -> Dict[str, Any]:
         if self.calls_left_today() <= 0:
-            raise LLMError(f"Tope diario de {self.max_calls_per_day} llamadas a Claude alcanzado")
+            raise LLMError(f"Tope diario de {self.max_calls_per_day} llamadas a Claude alcanzado "
+                           "(se cambia en VLA_LLM_MAX_CALLS_PER_DAY)")
         self.sandbox.mkdir(parents=True, exist_ok=True)
         cmd = [
             self.claude_bin, "-p",

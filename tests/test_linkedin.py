@@ -1,7 +1,8 @@
 import unittest
 
 from vla import linkedin
-from vla.linkedin import LinkedIn, LinkedInError, escape_little, parse_callback, to_little
+from vla.http import Response
+from vla.linkedin import Duplicate, LinkedIn, LinkedInError, Unconfirmed, escape_little, parse_callback, to_little
 from tests.helpers import FakeLinkedIn
 
 
@@ -67,6 +68,41 @@ class ClientTest(unittest.TestCase):
         init, put = self.fake.calls
         self.assertEqual(init[2]["json_body"], {"initializeUploadRequest": {"owner": "urn:li:person:p1"}})
         self.assertEqual((put[0], put[2]["body"]), ("PUT", b"png"))
+
+    def test_document_upload_returns_the_urn(self):
+        self.assertEqual(self.li.upload_document("tok", "urn:li:person:p1", b"%PDF"), "urn:li:document:DOC1")
+        self.assertEqual(self.fake.calls[0][1], linkedin.DOCUMENTS_URL)
+
+    def test_a_lost_answer_a_duplicate_and_a_refusal_are_different_things(self):
+        self.fake.lost = 1
+        with self.assertRaises(Unconfirmed):
+            self.li.create_post("tok", "urn:li:person:p1", "Hola")
+        for status in (500, 502, 504):  # LinkedIn ha contestado, pero no dice si lo ha publicado
+            self.fake.status = status
+            with self.assertRaises(Unconfirmed):
+                self.li.create_post("tok", "urn:li:person:p1", "Hola")
+        self.fake.status, self.fake.duplicate_of = 0, "urn:li:share:9"
+        with self.assertRaises(Duplicate) as ctx:
+            self.li.create_post("tok", "urn:li:person:p1", "Hola")
+        self.assertEqual(ctx.exception.urn, "urn:li:share:9")
+        self.fake.duplicate_of, self.fake.offline = "", True
+        with self.assertRaises(LinkedInError) as ctx:
+            self.li.create_post("tok", "urn:li:person:p1", "Hola")
+        self.assertNotIsInstance(ctx.exception, Unconfirmed)
+        self.assertIn("No he podido conectar", str(ctx.exception))
+        self.assertTrue(all(kw["once"] for _, url, kw in self.fake.calls if url == linkedin.POSTS_URL))
+
+    def test_published_even_if_linkedin_does_not_say_which_post_it_is(self):
+        for headers, body, urn in (({}, b"", ""), ({}, b"no es json", ""), ({}, b'{"id": "urn:li:share:3"}', "urn:li:share:3"),
+                                   ({"x-linkedin-id": "urn:li:share:4"}, b"", "urn:li:share:4")):
+            self.li.request = lambda *a, _h=headers, _b=body, **kw: Response(201, _h, _b)
+            self.assertEqual(self.li.create_post("tok", "urn:li:person:p1", "Hola"), urn)
+
+    def test_introspection_sends_the_secret_in_the_body(self):
+        self.assertTrue(self.li.introspect("tok")["active"])
+        _, url, kw = self.fake.calls[0]
+        self.assertNotIn("?", url)
+        self.assertEqual(kw["data"], {"client_id": "cid", "client_secret": "secret", "token": "tok"})
 
     def test_errors_keep_the_status_and_hide_secrets(self):
         self.fake.status = 401

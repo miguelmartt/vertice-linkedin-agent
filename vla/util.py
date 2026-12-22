@@ -24,6 +24,15 @@ def child_env(*extra: str, prefixes: Tuple[str, ...] = ()) -> Dict[str, str]:
     return {k: v for k, v in os.environ.items() if k.upper() in keys or k.startswith(prefixes)}
 
 
+def zone_known(tz: str) -> bool:
+    """Si el sistema conoce esa zona horaria (en Windows no trae la base de datos)."""
+    try:
+        ZoneInfo(tz)
+        return True
+    except Exception:
+        return False
+
+
 def zone(tz: str) -> tzinfo:
     """Zona horaria; si el sistema no trae la base de datos (Windows), la local."""
     try:
@@ -64,6 +73,16 @@ def shorten(text: Optional[str], limit: int) -> str:
     return (cut or clean[: limit - 1]) + "…"
 
 
+_VARIATION_RE = re.compile("[\ufe00-\ufe0d\U000e0100-\U000e01ef]")  # los dos que faltan (FE0E y FE0F) son de los emojis
+
+
+def visible(text: str) -> str:
+    """Sin los caracteres que no se ven y esconden o cambian lo que se lee: controles, ancho cero, sentido de
+    la escritura y etiquetas Unicode. Se queda el que une los emojis compuestos."""
+    return "".join(ch for ch in text if ch in "\n\t\u200d" or not (
+        unicodedata.category(ch) in ("Cc", "Cf", "Co", "Cs") or _VARIATION_RE.match(ch)))
+
+
 def strip_accents(text: str) -> str:
     decomposed = unicodedata.normalize("NFKD", text)
     return "".join(c for c in decomposed if not unicodedata.combining(c))
@@ -79,8 +98,21 @@ def fmt_num(value: float) -> str:
     return f"{int(round(value)):,}".replace(",", ".")
 
 
+# --- mensajes largos de Telegram ------------------------------------------------
+
+_TAG_RE = re.compile(r"<(/?)([a-z][a-z0-9-]*)[^>]*>")
+_HALF_RE = re.compile(r"<[^>]*$|&[#\w]{0,9}$")  # una etiqueta o una entidad que el corte dejaría a medias
+
+
+def _cut(block: str, limit: int) -> int:
+    """Dónde cortar una línea más larga que `limit`: nunca dentro de una etiqueta ni de una entidad."""
+    half = _HALF_RE.search(block, 0, limit)
+    return half.start() if half and half.start() else limit
+
+
 def split_message(text: str, limit: int = 3900) -> List[str]:
-    """Trocea un mensaje largo por párrafos para no pasar del límite de Telegram."""
+    """Trocea un mensaje HTML largo por líneas para no pasar del límite de Telegram. Las etiquetas que
+    un corte deja abiertas se cierran y se vuelven a abrir en el trozo siguiente: si no, Telegram lo rechaza."""
     if len(text) <= limit:
         return [text]
     parts: List[str] = []
@@ -93,9 +125,21 @@ def split_message(text: str, limit: int = 3900) -> List[str]:
         if current:
             parts.append(current)
         while len(block) > limit:
-            parts.append(block[:limit])
-            block = block[limit:]
+            at = _cut(block, limit)
+            parts.append(block[:at])
+            block = block[at:]
         current = block
     if current:
         parts.append(current)
-    return parts
+
+    out: List[str] = []
+    open_tags: List[Tuple[str, str]] = []  # (nombre, etiqueta tal cual), de fuera adentro
+    for part in parts:
+        prefix = "".join(tag for _, tag in open_tags)
+        for m in _TAG_RE.finditer(part):
+            if not m.group(1):
+                open_tags.append((m.group(2), m.group(0)))
+            elif open_tags and open_tags[-1][0] == m.group(2):
+                open_tags.pop()
+        out.append(prefix + part + "".join(f"</{name}>" for name, _ in reversed(open_tags)))
+    return out

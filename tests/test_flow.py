@@ -7,8 +7,10 @@ from datetime import timedelta
 
 from vla import linkedin
 from vla.linkedin import to_little
+from vla.publisher import NeedsAuth
 from tests.helpers import (
-    ALT_CARD, CARD, CHAT, OWN_URL, POST_TEXT, FakeClaude, bot_for, cleanup, click, connect, drain, make_app, say,
+    CHAT, OWN_URL, POST_TEXT, FakeClaude, bot_for, cleanup, click, connect, drain, make_app,
+    make_older, say,
 )
 
 
@@ -50,8 +52,8 @@ class FlowTest(unittest.TestCase):
         # Claude propone la imagen con el post; se pinta y te llega antes del texto.
         self.assertEqual(post["card"]["layout"], "lista")
         page = self.app.render_png.pages[0]
-        for expected in ("solo si tú quieres", "Repo propio", "github.com/miguelmartt/demo-agent"):
-            self.assertIn(expected, page)
+        for expected in ("solo si tú quieres", "Código abierto", "github.com/miguelmartt/demo-agent"):
+            self.assertTrue(expected in page, expected)
         photo, caption = self.tg.photos[0]
         self.assertTrue(photo.startswith(b"\x89PNG"))
         self.assertIn("lista", caption)
@@ -72,7 +74,9 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(body["commentary"], to_little(post["text"]))
         self.assertIn("\\(eso es lo importante\\)", body["commentary"])
         self.assertIn("{hashtag|\\#|OpenSource}", body["commentary"])
-        self.assertEqual(body["content"], {"media": {"id": "urn:li:image:IMG1", "altText": CARD["alt"]}})
+        self.assertEqual(body["content"], {"media": {"id": "urn:li:image:IMG1", "altText": (
+            "Un agente que publica solo si tú quieres. Busca novedades cada tres horas. Redacta el post con Claude. "
+            "Publica cuando pulsas el botón.")}})
         upload = next(kw for m, url, kw in self.li.calls if m == "PUT")
         self.assertEqual(upload["body"], photo)  # sube la misma imagen que viste
         self.assertEqual(upload["headers"]["Authorization"], "Bearer " + "AQ" + "t" * 60)
@@ -82,17 +86,22 @@ class FlowTest(unittest.TestCase):
         self.assertIn("https://www.linkedin.com/feed/update/urn:li:share:777/", self.tg.text())
         self.assertNotIn("⚠️", self.tg.text())
 
-    def test_without_images_the_post_keeps_the_link_card(self):
+    def test_without_images_the_post_goes_with_the_link_card_you_see(self):
         self.use_app(VLA_IMAGES="0")
         connect(self.app)
         self.app.draft()
-        self.assertEqual(self.tg.photos, [])
-        self.assertNotIn("image:", str(self.tg.last_buttons()))
+        review = self.tg.messages[-1][0]
+        self.assertIn("con la tarjeta de su enlace y la imagen de arriba", review)
+        self.assertIn("🔗 <b>miguelmartt/demo-agent</b>\nAgente de demostración", review)
+        self.assertIsNone(self.tg.find("image:"))
+        self.assertIsNone(self.tg.find("carousel:"))
         click(self.bot, self.tg.button("publish:"))
         drain(self.app)
-        body = self.li.posts()[0]
-        self.assertEqual(body["content"]["article"]["source"], OWN_URL)
-        self.assertEqual(body["content"]["article"]["thumbnail"], "urn:li:image:IMG1")
+        self.assertEqual(self.li.posts()[0]["content"], {"article": {
+            "source": OWN_URL, "title": "miguelmartt/demo-agent", "description": "Agente de demostración",
+            "thumbnail": "urn:li:image:IMG1"}})
+        upload = next(kw for m, url, kw in self.li.calls if m == "PUT")
+        self.assertEqual(upload["body"], self.tg.photos[0][0])
 
     def test_new_image_replaces_the_picture_and_the_old_publish_button(self):
         connect(self.app)
@@ -112,36 +121,25 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(self.li.posts(), [])
         click(self.bot, self.tg.button("publish:"))
         drain(self.app)
-        self.assertEqual(self.li.posts()[0]["content"]["media"]["altText"], ALT_CARD["alt"])
+        self.assertEqual(self.li.posts()[0]["content"]["media"]["altText"],
+                         "Nada se publica sin tu visto bueno. Un agente de LinkedIn con freno de mano.")
 
     def test_an_invalid_image_twice_still_gives_a_post_with_the_link_card(self):
         self.app.llm.runner = FakeClaude(images=[{"layout": "collage"}, {"layout": "collage"}])
         self.app.draft()
         self.assertEqual(len(self.app.llm.runner.prompts), 2)
         self.assertIn("imagen:", self.app.llm.runner.prompts[1])
-        self.assertIsNone(self.app.db.open_post()["card"])
-        self.assertEqual(self.tg.photos, [])
-        self.assertIn("con tarjeta e imagen del enlace", self.tg.messages[-1][0])
+        self.assertEqual(self.app.db.open_post()["card"]["layout"], "enlace")
+        self.assertIn("con la tarjeta de su enlace", self.tg.messages[-1][0])
 
     def test_if_chromium_fails_the_post_goes_with_the_link_card(self):
         connect(self.app)
         self.app.render_png.fail = True
         self.app.draft()
-        self.assertEqual(self.tg.photos, [])
+        self.assertNotIn("Imagen del post", self.tg.text())
         click(self.bot, self.tg.button("publish:"))
         drain(self.app)
         self.assertIn("article", self.li.posts()[0]["content"])
-
-    def test_rejected_image_falls_back_to_the_link_card(self):
-        connect(self.app)
-        self.li.reject_media = True
-        self.app.draft()
-        click(self.bot, self.tg.button("publish:"))
-        drain(self.app)
-        posts = self.li.posts()
-        self.assertEqual([list(p["content"]) for p in posts], [["media"], ["article"]])
-        self.assertIn("ha rechazado la imagen", self.tg.text())
-        self.assertEqual(self.app.db.post(1)["status"], "published")
 
     def test_old_images_are_pruned_but_not_the_open_drafts(self):
         self.app.draft()
@@ -160,7 +158,7 @@ class FlowTest(unittest.TestCase):
         self.app.draft()
         click(self.bot, self.tg.button("publish:"))
         drain(self.app)
-        shortlist = self.app.shortlist()
+        shortlist = self.app.writer.shortlist()
         self.assertEqual({c["kind"] for c in shortlist}, {"model", "ai", "repo", "news"})
 
     def test_double_click_on_publish_only_publishes_once(self):
@@ -172,25 +170,13 @@ class FlowTest(unittest.TestCase):
         drain(self.app)
         self.assertEqual(len(self.li.posts()), 1)
 
-    def test_rejected_card_is_published_as_text_only(self):
-        self.use_app(VLA_IMAGES="0")
-        connect(self.app)
-        self.li.reject_article = True
-        self.app.draft()
-        click(self.bot, self.tg.button("publish:"))
-        drain(self.app)
-        posts = self.li.posts()
-        self.assertEqual(len(posts), 2)
-        self.assertNotIn("content", posts[1])
-        self.assertIn("sin tarjeta", self.tg.text())
-
     def test_revoked_token_fails_with_retry_and_renew_hint(self):
         connect(self.app)
         self.app.draft()
         self.li.status = 401
         click(self.bot, self.tg.button("publish:"))
         drain(self.app)
-        post = self.app.db.open_post()
+        post = self.app.db.post(1)
         self.assertEqual(post["status"], "failed")
         self.assertIn("/linkedin", self.tg.messages[-1][0])
         self.assertTrue(self.tg.button("publish:"))  # «Reintentar»
@@ -264,16 +250,27 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(len(self.app.llm.runner.prompts), calls)
         self.assertIn("borrador sin decidir", self.tg.text())
 
-    def test_scheduled_draft_replaces_a_stale_one(self):
+    def test_the_next_turn_replaces_a_stale_draft_but_not_a_recent_one(self):
         self.app.draft()
         stale = self.app.db.open_post()
+        self.app.draft()  # aún es de hoy: el turno no prepara otro
+        self.assertEqual(self.app.db.open_post()["id"], stale["id"])
+        self.assertEqual(len(self.app.llm.runner.prompts), 1)
+
+        make_older(self.app, stale["id"], hours=48)
         self.app.draft()
         self.assertEqual(self.app.db.post(stale["id"])["status"], "expired")
-        self.assertNotEqual(self.app.db.open_post()["id"], stale["id"])
+        new = self.app.db.open_post()
+        self.assertNotEqual(new["id"], stale["id"])
+        self.assertIn("ha caducado", self.tg.messages[-1][0])
+
+        click(self.bot, "revive:")  # te ibas a decidir justo ahora: se puede recuperar
+        self.assertEqual(self.app.db.post(stale["id"])["status"], "review")
+        self.assertEqual(self.app.db.post(new["id"])["status"], "review")
 
     def test_repos_command_drafts_about_the_chosen_repo(self):
         say(self.bot, "/repos")
-        click(self.bot, self.tg.button("own:"))
+        click(self.bot, "item:")
         drain(self.app)
         self.assertIn(OWN_URL, self.app.db.open_post()["text"])
 
@@ -333,7 +330,7 @@ class LinkedInAuthTest(unittest.TestCase):
         self.assertEqual(kw["data"]["code"], "THE-CODE")
         self.assertEqual(kw["data"]["client_secret"], "client-secret-value")
         self.assertNotIn("client-secret", token_url)
-        self.assertEqual(self.app.linkedin_session()[1], "urn:li:person:abc123")
+        self.assertEqual(self.app.publisher.session()[1], "urn:li:person:abc123")
         self.assertIn("Conectado a LinkedIn como <b>Miguel</b>", self.tg.text())
         self.assertIsNone(self.app.db.get_meta("li_auth"))  # de un solo uso
 
@@ -374,6 +371,41 @@ class LinkedInAuthTest(unittest.TestCase):
         self.app.daily()
         self.app.daily()
         self.assertEqual(self.tg.text().count("ha caducado"), 1)
+
+    def test_linkedin_has_the_last_word_on_the_permission(self):
+        connect(self.app, days=40)
+        self.li.status = 503
+        self.app.daily()  # si LinkedIn no contesta, se queda como estaba
+        self.assertNotIn("permiso", self.tg.text())
+        self.li.status = 0
+        self.li.expires_at = int((self.app.now() + timedelta(days=5)).timestamp())
+        self.app.daily()
+        self.assertIn("en 5 días", self.tg.text())
+        self.li.active = False  # lo has retirado desde tu cuenta de LinkedIn
+        self.app.daily()
+        self.app.daily()
+        self.assertEqual(self.tg.text().count("lo has retirado"), 1)
+        with self.assertRaises(NeedsAuth):
+            self.app.publisher.session()
+
+    def test_renewing_the_permission_brings_back_what_it_had_blocked(self):
+        self.app.collect()
+        connect(self.app)
+        self.app.draft()
+        self.li.status = 401
+        click(self.bot, "publish:")
+        drain(self.app)
+        self.assertEqual(self.app.db.post(1)["status"], "failed")
+        self.li.status = 0
+        state = self.auth_link().split("state=", 1)[1].split("&", 1)[0]
+        say(self.bot, f"https://verticedev.es/linkedin/callback?code=THE-CODE&state={state}")
+        drain(self.app)
+        self.assertIn("Este se quedó sin publicar", self.tg.text())
+        self.assertEqual(self.li.posts(), [])  # vuelve con sus botones; publicar lo decides tú
+        click(self.bot, "publish:")
+        drain(self.app)
+        self.assertEqual(self.app.db.post(1)["status"], "published")
+        self.assertEqual(len(self.li.posts()), 1)
 
     def test_old_api_version_is_reported_once_a_month(self):
         cleanup(self.app)

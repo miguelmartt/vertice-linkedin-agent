@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import json
+import re
 import secrets
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -81,16 +82,36 @@ class Telegram:
             }
             if buttons and i == len(parts) - 1:
                 payload["reply_markup"] = keyboard(buttons)
-            message_id = self.call("sendMessage", payload)["message_id"]
+            try:
+                message_id = self.call("sendMessage", payload)["message_id"]
+            except TelegramError as exc:
+                if "can't parse entities" not in str(exc):
+                    raise
+                # Mejor sin formato que un borrador que no llega.
+                del payload["parse_mode"]
+                payload["text"] = html.unescape(re.sub(r"</?[a-z][^>]*>", "", part))
+                message_id = self.call("sendMessage", payload)["message_id"]
         return message_id
 
     def send_photo(self, photo: bytes, caption: str = "") -> Optional[int]:
-        """Envía una imagen (PNG o JPG) con un pie corto en HTML. Devuelve el id del mensaje."""
+        """Envía una imagen (PNG, JPG o GIF) con un pie corto en HTML. Devuelve el id del mensaje."""
         if self.dry_run:
             self.printer(f"[telegram] imagen de {len(photo)} bytes: {caption}")
             return None
         fields = {"chat_id": self.chat_id, "caption": caption[:1024], "parse_mode": "HTML"}
-        result = self.call("sendPhoto", timeout=60, upload=multipart(fields, "photo", "post.png", photo, "image/png"))
+        kind = "jpeg" if photo.startswith(b"\xff\xd8") else "gif" if photo.startswith(b"GIF8") else "png"
+        result = self.call("sendPhoto", timeout=60, upload=multipart(fields, "photo", f"post.{kind}", photo, f"image/{kind}"))
+        return result["message_id"]
+
+    def send_document(self, content: bytes, filename: str, caption: str = "",
+                      content_type: str = "application/pdf") -> Optional[int]:
+        """Envía un archivo con un pie corto en HTML. Devuelve el id del mensaje."""
+        if self.dry_run:
+            self.printer(f"[telegram] archivo {filename} de {len(content)} bytes: {caption}")
+            return None
+        fields = {"chat_id": self.chat_id, "caption": caption[:1024], "parse_mode": "HTML"}
+        result = self.call("sendDocument", timeout=60,
+                           upload=multipart(fields, "document", filename, content, content_type))
         return result["message_id"]
 
     def edit_buttons(self, message_id: Optional[int], buttons: Optional[Sequence[Sequence[Button]]] = None) -> None:

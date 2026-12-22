@@ -1,4 +1,5 @@
 import unittest
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 
 from vla import http, sources
@@ -53,7 +54,7 @@ class SourcesTest(unittest.TestCase):
         self.assertEqual(len(items), 1)
         item = items[0]
         self.assertEqual((item["title"], item["source"], item["kind"]), ("Nuevo modelo Lab-2", "Lab News", "ai"))
-        self.assertEqual(item["summary"], "Un modelo más rápido .")
+        self.assertEqual(item["summary"], "Un modelo más rápido.")
         self.assertEqual(item["image"], "https://img.example.com/lab2.png")
 
     def test_atom_feed(self):
@@ -88,6 +89,58 @@ class SourcesTest(unittest.TestCase):
         items = sources.own_repos(["me"], exclude=["hidden"], now=NOW, get=get)
         self.assertEqual([i["key"] for i in items], ["own:me/tool", "own:me/tool@v2.0", "own:me/quiet"])
         self.assertEqual(items[1]["score"], 1.0)
+
+    def test_only_the_last_release_of_your_repo_is_news(self):
+        def get(method, url, params=None, **kw):
+            if url.endswith("/users/me/repos"):
+                return [{"name": "tool", "full_name": "me/tool", "pushed_at": iso(1), "created_at": iso(90)}]
+            return [{"tag_name": f"v1.{n}", "name": f"tool 1.{n}", "published_at": iso(5 - n), "body": f"Notas {n}"}
+                    for n in range(4)]
+        items = sources.own_repos(["me"], now=NOW, get=get)
+        self.assertEqual([i["title"] for i in items], ["me/tool", "tool 1.3"])
+        self.assertEqual((items[1]["url"], items[1]["summary"]),
+                         ("https://github.com/me/tool/releases/tag/v1.3", "Notas 3"))
+
+    def test_watched_releases_skip_patches_previews_and_moving_tags(self):
+        releases = {
+            "a/big": [{"tag_name": "v2.0.1", "published_at": iso(1)}, {"tag_name": "v2.0.0", "published_at": iso(2)}],
+            "b/patch": [{"tag_name": "1.4.7", "published_at": iso(1)}],
+            "c/preview": [{"tag_name": "v3.0.0", "published_at": iso(1), "prerelease": True}],
+            "d/moving": [{"tag_name": "stable", "published_at": iso(1)}],
+            "e/old": [{"tag_name": "v1.0.0", "published_at": iso(30)}],
+        }
+        items = sources.watched_releases(list(releases), NOW,
+                                         get=lambda m, url, **kw: releases[url.split("/repos/")[1][:-len("/releases")]])
+        self.assertEqual([(i["title"], i["kind"]) for i in items], [("a/big v2.0.0", "release")])
+
+    def test_your_blog_and_other_media(self):
+        fetch = lambda url, **kw: Response(200, {}, rss())  # noqa: E731
+        article = sources.feed("https://me.example.com/feed", NOW, days=30, kind="article", fetch=fetch)
+        self.assertEqual([i["title"] for i in article], ["Nuevo modelo Lab-2", "Algo antiguo"])
+        news = sources.feed("https://media.example.com/feed", NOW, kind="news", fetch=fetch)
+        self.assertEqual((news[0]["kind"], news[0]["score"]), ("news", 0.3))  # nada en el título dice que sea tech
+
+    def test_a_link_you_send(self):
+        item = sources.link_item("https://www.lab.example.com/a/?utm_source=x", fetch=fake_fetch)
+        self.assertEqual((item["title"], item["url"], item["source"]),
+                         ("Demo", "https://www.lab.example.com/a", "lab.example.com"))
+        pdf = lambda url, **kw: Response(200, {"content-type": "application/pdf"}, b"%PDF")  # noqa: E731
+        with self.assertRaises(http.HttpError) as ctx:
+            sources.link_item("https://a.es/informe.pdf", fetch=pdf)
+        self.assertIn("no es una página web", str(ctx.exception))
+
+    def test_release_notes_come_before_the_readme(self):
+        item = {"kind": "release", "key": "release:a/big@v2.0.0", "summary": "Motor nuevo",
+                "url": "https://github.com/a/big/releases/tag/v2.0.0"}
+        out = sources.details(item, fetch=fake_fetch, request=fake_request)
+        self.assertTrue(out["text"].startswith("Notas de la versión: Motor nuevo\n\nREADME:"))
+        self.assertEqual(len(sources.details(item, limit=20, fetch=fake_fetch, request=fake_request)["text"]), 20)
+
+    def test_what_the_image_says_about_the_topic(self):
+        for kind, key, expected in (("own", "own:a/b", "Código abierto"), ("own", "own:a/b@v1", "Versión nueva"),
+                                    ("article", "feed:x", "En el blog"), ("idea", "idea:x", "Apunte"),
+                                    ("news", "hn:1", "Noticia tech")):
+            self.assertEqual(sources.public_label({"kind": kind, "key": key}), expected)
 
     def test_page_meta_prefers_the_article_and_ignores_scripts(self):
         html = ('<html><head><title>T</title><meta property="og:image" content="/img/card.png">'
@@ -125,6 +178,61 @@ class FeedParsingTest(unittest.TestCase):
         title, entries = sources.parse_feed(rss())
         self.assertEqual(title, "Lab News")
         self.assertEqual(len(entries), 2)
+
+    def test_a_feed_cut_by_size_gives_what_has_arrived(self):
+        cut = rss()[:rss().index(b"Algo antiguo") + 4]
+        title, entries = sources.parse_feed(cut)
+        self.assertEqual((title, entries[0]["title"]), ("Lab News", "Nuevo modelo Lab-2"))
+
+    def test_what_is_not_a_feed_is_an_error(self):
+        for raw in (b"", b"<html><body>Hola</body>", b"{}", b"<rss><channel><title>x"):
+            with self.assertRaises(ET.ParseError):
+                sources.parse_feed(raw)
+
+    def test_a_broken_link_only_loses_its_own_entry(self):
+        broken = "https://[roto"
+        fresh = rss().replace(b"https://lab.example.com/old", broken.encode()).replace(b"Algo antiguo", b"Roto")
+        found = sources.feed("https://f.example/rss", datetime.now(timezone.utc), days=30,
+                             fetch=lambda url, **kw: Response(200, {}, fresh))
+        self.assertEqual([i["title"] for i in found], ["Nuevo modelo Lab-2"])
+        hits = {"hits": [{"objectID": n, "title": "An AI story", "url": url, "points": 900}
+                         for n, url in (("1", broken), ("2", "https://ok.example/"))]}
+        found = sources.hackernews(datetime.now(timezone.utc), 250, get=lambda *a, **kw: hits)
+        self.assertEqual([i["key"] for i in found], ["hn:2"])
+        page = sources.page_meta(f'<title>Demo</title><meta property="og:image" content="{broken}"><p>Hola</p>')
+        self.assertEqual((page["image"], page["text"]), ("", "Hola"))
+        with self.assertRaises(http.HttpError):
+            sources.link_item(broken)
+
+    def test_tags_inside_a_sentence_do_not_split_words(self):
+        for page, text in (("<p>El <b>archivo</b>, (<code>.env</code>).</p><p>Otro<br/>más</p>", "El archivo, (.env). Otro más"),
+                           ("<ul><li>Uno</li><li>D<i>os</i></li></ul>Usa .NET<img src=x>ya", "Uno Dos Usa .NET ya"),
+                           ("<time>Junio de 2026</time><span><b>4.200</b></span><span>estrellas</span>", "Junio de 2026 4.200 estrellas"),
+                           ("<nav>Menú</nav>Hola<script>x()</script><svg><title>Icono</title></svg> fin", "Hola fin")):
+            self.assertEqual(sources.html_to_text(page), text)
+        page = sources.page_meta("<title>Mi web</title><p>Fuera</p><article> </article><main><p>Den<b>tro</b>.</p></main>")
+        self.assertEqual((page["title"], page["text"]), ("Mi web", "Dentro."))
+
+    def test_related_cards_are_not_the_article(self):
+        cards = "<article>Otro artículo</article><article>Y otro más</article>"
+        story = "<p>Lo que cuenta la página.</p>" * 30
+        self.assertIn("Lo que cuenta", sources.page_meta(f"<main>{story}{cards}</main>")["text"])
+        self.assertNotIn("Menú", sources.page_meta(f"<div>Menú</div><main><article>{story}</article></main>")["text"])
+
+    def test_a_feed_with_its_own_entities_is_refused_before_parsing_it(self):
+        entities = '[<!ENTITY a "aaaaaaaaaa"><!ENTITY b "&a;&a;&a;">]'
+        rest = "<rss><channel><title>&b;</title></channel></rss>"
+        for name, bomb in (("directa", f"<!DOCTYPE lolz {entities}>{rest}"),
+                           ("tras un comentario y una instrucción", f"<!-- hola --><?pi?><!DOCTYPE lolz {entities}>{rest}"),
+                           ("con un > en el identificador", f'<!DOCTYPE lolz SYSTEM "a>b" {entities}>{rest}'),
+                           ("de parámetro", f'<!DOCTYPE lolz [<!ENTITY % p "x">]>{rest}'),
+                           ("cortada", f"<!DOCTYPE lolz {entities}><rss><channel><item>")):
+            for encoding in ("utf-8", "utf-16"):
+                with self.subTest(name, encoding=encoding), self.assertRaises(ValueError) as ctx:
+                    sources.parse_feed(bomb.encode(encoding))
+                self.assertIn("entidades", str(ctx.exception))
+        plain = '<!DOCTYPE rss PUBLIC "-//Netscape//DTD RSS 0.91//EN" "https://x.example/rss.dtd">' + rest.replace("&b;", "Hola")
+        self.assertEqual(sources.parse_feed(plain.encode())[0], "Hola")
 
 
 if __name__ == "__main__":
