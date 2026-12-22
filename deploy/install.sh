@@ -12,7 +12,8 @@ shopt -s inherit_errexit 2>/dev/null || true
 
 readonly APP="vertice-linkedin-agent"
 readonly SERVICE_USER="vla"
-readonly SRC_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+SRC_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+readonly SRC_DIR
 readonly INSTALL_DIR="/opt/${APP}"
 readonly STATE_DIR="/var/lib/${APP}"
 readonly CONF_DIR="/etc/${APP}"
@@ -36,7 +37,11 @@ if ! id -u "${SERVICE_USER}" >/dev/null 2>&1; then
     useradd --system --home-dir "${STATE_DIR}" --shell /sbin/nologin "${SERVICE_USER}"
 fi
 
-info "Copiando el código a ${INSTALL_DIR}"
+version_of() { sed -n 's/^__version__ = "\(.*\)"$/\1/p' "$1/vla/__init__.py" 2>/dev/null || true; }
+OLD_VERSION="$(version_of "${INSTALL_DIR}")"
+NEW_VERSION="$(version_of "${SRC_DIR}")"
+readonly OLD_VERSION NEW_VERSION
+info "Copiando la versión ${NEW_VERSION} a ${INSTALL_DIR}${OLD_VERSION:+ (estaba la ${OLD_VERSION})}"
 install -d -o root -g root -m 0755 "${INSTALL_DIR}"
 staging="$(mktemp -d "${INSTALL_DIR}/.vla.XXXXXX")"
 cp -a "${SRC_DIR}/vla" "${staging}/vla"
@@ -73,14 +78,22 @@ exec runuser -u ${SERVICE_USER} -- env -i HOME=${STATE_DIR} VLA_STATE_DIR=${STAT
 EOF
 chmod 0755 /usr/local/bin/vla
 
-if ! command -v chromium-browser >/dev/null && [[ ! -x /usr/lib64/chromium-browser/headless_shell ]]; then
+if ! command -v chromium-browser >/dev/null && [[ ! -x /usr/lib64/chromium-browser/headless_shell ]] \
+        && ! grep -qE '^VLA_(CHROMIUM=.+|IMAGES=0)' "${ENV_FILE}"; then
     warn "Sin Chromium los posts salen sin imagen (con la tarjeta del enlace). Para las imágenes:"
     warn "  dnf install -y epel-release && dnf install -y chromium-headless"
 fi
 
+# El servicio no puede modificar Claude Code, así que tampoco se actualiza solo: hay que repetir su instalación.
 claude_bin="${STATE_DIR}/.local/bin/claude"
+claude_state=""
 if [[ ! -x "${claude_bin}" ]]; then
-    warn "Claude Code no está instalado para ${SERVICE_USER}. Instálalo con:"
+    claude_state="no está instalado para ${SERVICE_USER}. Instálalo con:"
+elif [[ -n "$(find -L "${claude_bin}" -mtime +45 2>/dev/null || true)" ]]; then
+    claude_state="lleva más de 45 días sin actualizar. Para ponerlo al día:"
+fi
+if [[ -n "${claude_state}" ]]; then
+    warn "Claude Code ${claude_state}"
     warn "  runuser -u ${SERVICE_USER} -- env HOME=${STATE_DIR} bash -c 'curl -fsSL https://claude.ai/install.sh | bash'"
 fi
 

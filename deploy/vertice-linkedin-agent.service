@@ -18,6 +18,8 @@ WorkingDirectory=/opt/vertice-linkedin-agent
 ExecStart=/usr/bin/python3 -m vla run
 Restart=on-failure
 RestartSec=30
+# 2: falta una variable o tiene un valor que no vale. Reintentar no lo arregla.
+RestartPreventExitStatus=2
 TimeoutStopSec=30
 UMask=0077
 
